@@ -1,5 +1,6 @@
 // PR Flow: every PR your agents opened and where it is. A side panel with a list; a PR opens
-// in the same panel. It only reads: nothing here writes to GitHub or sends to an agent.
+// in the same panel. It reads, and writes to GitHub only what you send yourself: a comment or a
+// reply on a diff, resolving a thread, and the merge button. Nothing is ever sent to an agent.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, TextView, v_virtual_list, TextareaState, Textarea } from "gpui-base";
 import { agents, panes, spaces, focused, exec, run, theme, props, settings, shared, setShared, nextCommand, layout, window as appWindow } from "herdr";
@@ -7,20 +8,25 @@ import { MERGE_METHODS, createGh, parseRemote, parseWorktrees, runIdFromUrl } fr
 import { createTracker } from "./tracker.js";
 import { translator, relative, effectiveLang } from "./i18n.js";
 import { facts, steps, openThreads, logTail, flowLine, flowRows, jobSteps, issueState, issueLabel, orgsOf, byOrg, reposOf, byRepo } from "./present.js";
-import { parseDiff, commentTarget, withComments } from "./diff.js";
+import { parseDiff, filesFromApi, linesOf, commentTarget, threadTarget, withComments } from "./diff.js";
 import { parseDuration, sanitize } from "./text.js";
+import { languageOf, tokens } from "./highlight.js";
 import { REPO, due, parseRelease, offer, updatePrompt } from "./update.js";
 import { VERSION } from "./version.js";
 
 const MOD = "pr-flow";
 const VIEW_KEY = "pr-flow.view";
 const LANG_KEY = "pr-flow.lang";
+const TOUCH_KEY = "pr-flow.touched"; // { url, at }: the viewer just wrote to this PR
 const TICK_MS = 5000;
 const FILES_FOLD_AT = 10; // more changed files than this start folded
 
 const icon = (name, size, color) => svg(`mods/${MOD}/${name}.svg`).size(size).flex_none().text_color(color);
 const toneColor = (t, tone) => ({ ok: t.ansi2, bad: t.ansi1, warn: t.blocked, wait: t.foreground, run: t.working, merge: t.ansi2, merged: t.ansi5, dim: t.dim, comment: t.muted, todo: t.dim }[tone] ?? t.muted);
 const mono = () => settings().font_family ?? "JetBrains Mono";
+// Code is colored with the theme's terminal colors, all but its red and green: in a diff those
+// already mean removed and added.
+const codeColors = (t) => ({ com: t.dim, str: t.ansi3, num: t.ansi5, kw: t.ansi6, type: t.ansi14, fn: t.ansi12, key: t.ansi12, tag: t.ansi6, attr: t.ansi12 });
 
 function factIcon(tone, t) {
   const c = toneColor(t, tone);
@@ -90,6 +96,7 @@ export default class PrFlow extends View {
   init(_props, cx) {
     const p = props() ?? {};
     this.viewer = p.screen === "viewer";
+    this.syntax = p.syntax !== false; // code colors in a diff
     this.system = localStorage.getItem("lang") ?? "en";
     this.useLang();
     this.handle = cx.focus_handle();
@@ -102,6 +109,7 @@ export default class PrFlow extends View {
       this.loaded = null; this.file = 0;
       this.threads = []; this.head = null;
       this.composing = null; // { path, line, side }: the line being commented on
+      this.replying = null; // the thread being answered or resolved (diff.js threadTarget)
       this.sending = false; this.commentError = null;
       this.commentInput = TextareaState.new({ rows: 3, placeholder: this.t("comment_placeholder") });
       return;
@@ -149,6 +157,7 @@ export default class PrFlow extends View {
     // Update notice: at most one check a day, kept in localStorage across restarts.
     this.update = this.loadUpdate();
     this.copied = false;
+    this.touchedAt = shared(TOUCH_KEY)?.at ?? null;
     this.checkUpdate(cx);
     cx.timer.every(60 * 60_000, (cx) => this.checkUpdate(cx));
     this.tick(cx);
@@ -255,7 +264,14 @@ export default class PrFlow extends View {
   }
 
   tick(cx) {
-    if (this.busy || hidden()) return;
+    if (hidden()) return; // a touched PR waits too: touchedAt stays, so it is read once shown
+    // The viewer sent a comment or resolved a thread: read that PR again now, not at its next turn.
+    const touched = shared(TOUCH_KEY);
+    if (touched?.at && touched.at !== this.touchedAt) {
+      this.touchedAt = touched.at;
+      cx.spawn(async (cx) => { await this.tracker.refresh(touched.url); cx.notify(); });
+    }
+    if (this.busy) return;
     this.checkUpdate(cx); // the hourly timer may only ever fire while hidden
     this.busy = true;
     const before = this.signature();
@@ -627,8 +643,9 @@ export default class PrFlow extends View {
             .child(div().flex_1().min_w(0).truncate().child(issue.title))
             .child(div().flex_none().text_size(11.5).text_color(t.muted).child(state.label));
         }))))
-        .when(threads.length > 0, (e) => e.child(this.section(tr("comments_open", threads.length), t)).child(v_flex().px(14).gap(8).children(threads.map((x) =>
-          v_flex().w_full().p(10).gap(4).rounded(8).bg(t.raised)
+        .when(threads.length > 0, (e) => e.child(this.section(tr("comments_open", threads.length), t)).child(v_flex().px(14).gap(8).children(threads.map((x, i) =>
+          v_flex().id(`thread-${i}`).w_full().p(10).gap(4).rounded(8).bg(t.raised)
+            .when(Boolean(x.path), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.showFile(card, x.path); cx.notify(); }))
             .child(h_flex().w_full().gap(6).text_size(11).text_color(t.dim).child(div().min_w(0).truncate().child(sanitize(x.where))).child(div().flex_1()).child(div().flex_none().child(sanitize(x.who))))
             .child(div().text_size(12.5).child(sanitize(x.body).slice(0, 400)))))))
         .child(h_flex().id("files-head").px(14).pt(16).pb(8).gap(6).items_center().text_size(11.5).font_medium().text_color(t.dim).cursor_pointer()
@@ -731,9 +748,14 @@ export default class PrFlow extends View {
         if (target.kind === "log") this.lines = sanitize(await gh.failedLog(target.repo, target.runId)).split("\n");
         else {
           this.gh = gh;
-          const [diff, head] = await Promise.all([gh.fetchDiff(target.url), gh.fetchHead(target.url)]);
+          // GitHub refuses one diff for a large PR (over 300 files or 20,000 lines): then take
+          // it file by file, and parse each file when it's opened.
+          const [files, head] = await Promise.all([
+            gh.fetchDiff(target.url).then(parseDiff, async () => filesFromApi(await gh.fetchFiles(target.url))),
+            gh.fetchHead(target.url),
+          ]);
           this.head = head;
-          this.files = parseDiff(diff).map((f) => ({ ...f, lines: f.lines.map((l) => ({ ...l, text: sanitize(l.text) })) }));
+          this.files = files;
           this.file = Math.max(0, this.files.findIndex((f) => f.path === target.path));
           await this.loadThreads(target, cx);
         }
@@ -742,20 +764,32 @@ export default class PrFlow extends View {
     });
   }
 
+  // The open file's rows, cleaned the first time it's shown.
+  fileLines(file) {
+    if (file && !file.clean) {
+      file.lines = linesOf(file, this.t(file.renamed ? "no_diff" : "no_patch")).map((l) => ({ ...l, text: sanitize(l.text) }));
+      file.clean = true;
+    }
+    return file?.lines ?? [];
+  }
+
   // Comments are extra: the diff still shows when they can't load.
   async loadThreads(target, cx) {
     try {
       const { threads } = await this.gh.fetchThreads(target.url);
       if (this.target !== target) return;
-      this.threads = threads.map((x) => ({ ...x, comments: { nodes: (x.comments?.nodes ?? []).map((c) => ({ author: { login: sanitize(c.author?.login ?? "") }, body: sanitize(c.body) })) } }));
+      this.threads = threads.map((x) => ({ ...x, comments: { nodes: (x.comments?.nodes ?? []).map((c) => ({ fullDatabaseId: c.fullDatabaseId, author: { login: sanitize(c.author?.login ?? "") }, body: sanitize(c.body) })) } }));
       cx.notify();
     } catch {}
   }
 
+  // A click in the diff: on a line, a new comment there; on a comment, a reply in its thread.
   startComment(row, cx) {
-    const at = commentTarget(row);
-    if (!at || this.sending) return;
-    this.composing = { path: this.files[this.file].path, ...at };
+    if (this.sending) return;
+    const thread = threadTarget(row), at = thread ? null : commentTarget(row);
+    if (thread ? !thread.canReply && !thread.canResolve : !at) return;
+    this.replying = thread;
+    this.composing = at && { path: this.files[this.file].path, ...at };
     this.commentError = null;
     this.commentInput.focus();
     cx.notify();
@@ -764,21 +798,32 @@ export default class PrFlow extends View {
   cancelComment() {
     if (this.sending) return;
     this.composing = null;
+    this.replying = null;
     this.commentError = null;
     this.commentInput?.set_value("");
   }
 
-  sendComment(cx) {
-    const body = this.commentInput.value().trim(), at = this.composing, target = this.target;
-    if (!body || !at || this.sending) return;
-    this.sending = true;
+  // Sends what the composer holds: a comment on a line, or a reply in a thread. With `resolve`,
+  // the thread is resolved too, after the reply when there is one.
+  sendComment(cx, resolve = false) {
+    const body = this.commentInput.value().trim(), at = this.composing, thread = this.replying, target = this.target;
+    if (this.sending || (!at && !thread) || (!body && !(resolve && thread))) return;
+    this.sending = resolve ? "resolve" : "send";
     this.commentError = null;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await this.gh.comment(target.url, { commitId: this.head, body, ...at });
+        if (thread) {
+          if (body) {
+            await this.gh.reply(target.url, thread.commentId, body);
+            this.commentInput.set_value(""); // it's posted: a failed resolve must not send it twice
+            setShared(TOUCH_KEY, { url: target.url, at: Date.now() });
+          }
+          if (resolve) await this.gh.resolve(thread.id);
+        } else await this.gh.comment(target.url, { commitId: this.head, body, ...at });
         this.sending = false;
         this.cancelComment();
+        setShared(TOUCH_KEY, { url: target.url, at: Date.now() });
         await this.loadThreads(target, cx);
       } catch (error) {
         this.sending = false;
@@ -789,7 +834,8 @@ export default class PrFlow extends View {
   }
 
   composer(t) {
-    const tr = this.t, at = this.composing;
+    const tr = this.t, at = this.composing, thread = this.replying;
+    const where = thread ? `${thread.path}:${thread.line}` : `${at.path}:${at.line}`;
     const button = (id, label, primary, action) => h_flex().id(id).h(28).px(12).flex_none().items_center().rounded(6).text_size(12).cursor_pointer()
       .bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground).hover((s) => s.opacity(0.88)).on_click(action).child(label);
     return v_flex().id("composer").w_full().flex_none().p(10).gap(8).border_t(1).border_color(t.border).text_size(12.5)
@@ -797,12 +843,14 @@ export default class PrFlow extends View {
         if (e.key === "escape") { this.cancelComment(); cx.notify(); cx.stop_propagation(); }
         else if (e.key === "enter" && e.modifiers?.platform) { this.sendComment(cx); cx.stop_propagation(); }
       })
-      .child(div().truncate().text_size(11.5).text_color(t.dim).child(tr("comment_on", `${at.path}:${at.line}`)))
+      .child(div().truncate().text_size(11.5).text_color(t.dim).child(thread ? tr("reply_on", where, thread.who) : tr("comment_on", where)))
       .child(Textarea.new(this.commentInput).w_full().px(8).py(6).rounded(6).border_1().border_color(t.accent).bg(t.raised).text_color(t.foreground))
       .when(Boolean(this.commentError), (e) => e.child(div().text_size(11.5).text_color(t.ansi1).child(this.commentError)))
       .child(h_flex().w_full().gap(6).items_center().child(div().flex_1().text_size(11).text_color(t.dim).child("⌘↵"))
+        // Resolve sends what's written first, so nothing typed is lost.
+        .when(Boolean(thread?.canResolve), (e) => e.child(button("comment-resolve", tr(this.sending === "resolve" ? "resolving" : "resolve"), false, (_e, cx) => this.sendComment(cx, true))))
         .child(button("comment-cancel", tr("comment_cancel"), false, (_e, cx) => { this.cancelComment(); cx.notify(); }))
-        .child(button("comment-send", tr(this.sending ? "comment_sending" : "comment_send"), true, (_e, cx) => this.sendComment(cx))));
+        .when(!thread || thread.canReply, (e) => e.child(button("comment-send", tr(this.sending === "send" ? "comment_sending" : thread ? "reply_send" : "comment_send"), true, (_e, cx) => this.sendComment(cx)))));
   }
 
   closeViewer() {
@@ -810,9 +858,17 @@ export default class PrFlow extends View {
     if (mine) run("pane.close", { pane: mine.pane });
   }
 
-  viewerRow(l, t) {
+  // A line of code in color. Its pieces are found the first time the row is drawn and kept on it.
+  codeText(l, code) {
+    l.spans ??= tokens(l.text, code.lang);
+    if (!l.spans.some((s) => s.kind)) return div().flex_1().whitespace_nowrap().child(l.text);
+    return h_flex().flex_1().whitespace_nowrap().children(l.spans.map((s) => (s.kind ? div().text_color(code.colors[s.kind]) : div()).flex_none().whitespace_nowrap().child(s.text)));
+  }
+
+  viewerRow(l, t, code) {
     if (l.kind === "comment-head" || l.kind === "comment") {
-      return h_flex().w_full().h(20).flex_none().pl(98).items_center().bg(t.raised)
+      const answering = Boolean(this.replying) && l.thread?.id === this.replying.id;
+      return h_flex().w_full().h(20).flex_none().pl(98).items_center().bg(answering ? t.selected : t.raised).cursor_pointer()
         .text_color(l.kind === "comment" ? t.foreground : t.dim).child(div().whitespace_nowrap().child(l.text || " "));
     }
     if (l.kind === "hunk" || l.kind === "meta") return h_flex().w_full().h(20).flex_none().px(12).items_center().bg(t.raised).text_color(t.dim).child(div().truncate().child(l.text || "⋯"));
@@ -823,7 +879,7 @@ export default class PrFlow extends View {
       .child(div().w(38).flex_none().text_right().text_color(t.dim).child(l.oldNo === undefined ? "" : String(l.oldNo)))
       .child(div().w(38).flex_none().text_right().text_color(t.dim).child(l.newNo === undefined ? "" : String(l.newNo)))
       .child(div().w(22).flex_none().text_center().text_color(add ? t.ansi2 : del ? t.ansi1 : t.dim).child(add ? "+" : del ? "-" : ""))
-      .child(div().flex_1().whitespace_nowrap().child(l.text));
+      .child(code ? this.codeText(l, code) : div().flex_1().whitespace_nowrap().child(l.text));
   }
 
   viewerBody(t) {
@@ -844,7 +900,8 @@ export default class PrFlow extends View {
     if (!this.files.length) return div().p(14).text_color(t.dim).child(tr("no_diff"));
     const narrow = (this.size?.width ?? 800) < 620;
     const path = this.files[this.file]?.path;
-    const rows = withComments(this.files[this.file]?.lines ?? [], this.threads, path);
+    const rows = withComments(this.fileLines(this.files[this.file]), this.threads, path);
+    const lang = this.syntax ? languageOf(path) : null, code = lang ? { lang, colors: codeColors(t) } : null;
     return h_flex().flex_1().min_h(0).items_start()
       .child(v_flex().id("files").w(narrow ? 150 : 220).flex_none().h_full().p(6).gap(1).border_r(1).border_color(t.border).overflow_y_scrollbar().children(this.files.map((f, i) => {
         const { dir, name } = fileLine(f.path);
@@ -855,9 +912,9 @@ export default class PrFlow extends View {
       })))
       .child(v_flex().flex_1().min_w(0).h_full().child(div().flex_1().min_h(0).w_full().relative().font_family(mono()).text_size(11.5)
         .child(div().id("diff-x").size_full().overflow_x_scrollbar().child(div().w_full().min_w(Math.max(400, ...rows.map((l) => (l.text?.length ?? 0) * 7 + 130))).h_full().child(
-          v_virtual_list(`diff-${this.file}`, rows.length, 20, (i) => String(i), (r) => rows.slice(r.start, r.end).map((l) => this.viewerRow(l, t))).on_item_click((key, cx) => this.startComment(rows[Number(key)], cx)).size_full())))
+          v_virtual_list(`diff-${this.file}`, rows.length, 20, (i) => String(i), (r) => rows.slice(r.start, r.end).map((l) => this.viewerRow(l, t, code))).on_item_click((key, cx) => this.startComment(rows[Number(key)], cx)).size_full())))
         .child(Scrollbar.vertical(`diff-${this.file}`).viewport_from_layout().absolute().inset_0()))
-        .child(this.composing ? this.composer(t) : div().w_full().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(11).text_color(t.dim).child(tr("comment_hint"))));
+        .child(this.composing || this.replying ? this.composer(t) : div().w_full().flex_none().px(12).py(5).border_t(1).border_color(t.border).text_size(11).text_color(t.dim).child(tr("comment_hint"))));
   }
 
   renderViewer(t, cx) {
